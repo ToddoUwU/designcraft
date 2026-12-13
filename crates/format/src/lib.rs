@@ -1,302 +1,154 @@
-//! The native `.designcraft` format: a zip archive holding
-//!
-//! - `mimetype` (stored first, uncompressed): `application/vnd.designcraft+zip`
-//! - `document.json`: the [`Document`] (pretty JSON, documented by the serde model in `designcraft-doc`)
-//! - `assets/<id>.<ext>`: embedded placed files, byte-for-byte
-//! - `meta.json`: format version and generator
-//!
-//! Older single-file JSON documents (assets as base64 in `assetData`) still open.
+//! Thin DesignCraft model adapter for the shared native document format.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
-use std::io::{Cursor, Read, Write};
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
-use designcraft_doc::{AssetId, Document};
-use serde_json::{Value, json};
+use designcraft_doc::{AssetData, AssetId, Document, LinkedSource, Storage};
+#[cfg(test)]
+use serde_json::Value;
+#[cfg(test)]
+use std::collections::HashSet;
 
-pub const MIME: &str = "application/vnd.designcraft+zip";
-pub const VERSION: u32 = 1;
-
-#[derive(Debug, thiserror::Error)]
-pub enum FormatError {
-    #[error("not a DesignCraft document: {0}")]
-    NotOurs(String),
-    #[error("document is from a newer DesignCraft (format {0}); please update")]
-    TooNew(u32),
-    #[error("{0}")]
-    Io(String),
-}
-
-fn ext_for(mime: &str) -> &'static str {
-    match mime {
-        "image/png" => "png",
-        "image/jpeg" => "jpg",
-        "image/gif" => "gif",
-        "image/webp" => "webp",
-        "image/tiff" => "tif",
-        "application/pdf" => "pdf",
-        "image/svg+xml" => "svg",
-        _ => "bin",
-    }
-}
-
-/// Serialize a document to `.designcraft` bytes.
-pub fn save(doc: &Document) -> Result<Vec<u8>, FormatError> {
-    let io = |e: zip::result::ZipError| FormatError::Io(e.to_string());
-    let mut buf = Cursor::new(Vec::new());
-    {
-        let mut z = zip::ZipWriter::new(&mut buf);
-        let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-        let deflate = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        z.start_file("mimetype", stored).map_err(io)?;
-        z.write_all(MIME.as_bytes()).map_err(|e| FormatError::Io(e.to_string()))?;
-        z.start_file("meta.json", deflate).map_err(io)?;
-        let meta = json!({"format": "designcraft", "version": VERSION, "generator": concat!("DesignCraft ", env!("CARGO_PKG_VERSION"))});
-        z.write_all(meta.to_string().as_bytes()).map_err(|e| FormatError::Io(e.to_string()))?;
-        z.start_file("document.json", deflate).map_err(io)?;
-        let json = serde_json::to_vec_pretty(doc).map_err(|e| FormatError::Io(e.to_string()))?;
-        z.write_all(&json).map_err(|e| FormatError::Io(e.to_string()))?;
-        for (id, a) in &doc.assets {
-            if a.data.is_empty() {
-                continue;
-            }
-            // Already-compressed images are stored as-is.
-            let opts = if matches!(a.mime.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp") { stored } else { deflate };
-            z.start_file(format!("assets/{}.{}", id.0, ext_for(&a.mime)), opts).map_err(io)?;
-            z.write_all(&a.data).map_err(|e| FormatError::Io(e.to_string()))?;
-        }
-        z.finish().map_err(io)?;
-    }
-    Ok(buf.into_inner())
-}
-
-/// Read `.designcraft` bytes (zip, or the legacy single JSON file).
-pub fn load(bytes: &[u8]) -> Result<Document, FormatError> {
-    if bytes.starts_with(b"PK") {
-        return load_zip(bytes);
-    }
-    load_legacy_json(bytes)
-}
-
-fn load_zip(bytes: &[u8]) -> Result<Document, FormatError> {
-    let mut z = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| FormatError::NotOurs(e.to_string()))?;
-    let read = |z: &mut zip::ZipArchive<Cursor<&[u8]>>, name: &str| -> Option<Vec<u8>> {
-        let mut f = z.by_name(name).ok()?;
-        let mut v = Vec::new();
-        f.read_to_end(&mut v).ok()?;
-        Some(v)
-    };
-    if let Some(meta) = read(&mut z, "meta.json")
-        && let Ok(m) = serde_json::from_slice::<Value>(&meta)
-        && let Some(v) = m.get("version").and_then(Value::as_u64)
-        && v as u32 > VERSION
-    {
-        return Err(FormatError::TooNew(v as u32));
-    }
-    let json = read(&mut z, "document.json").ok_or_else(|| FormatError::NotOurs("missing document.json".into()))?;
-    let mut v: Value = serde_json::from_slice(&json).map_err(|e| FormatError::NotOurs(e.to_string()))?;
-    upgrade(&mut v);
-    let mut doc: Document = serde_json::from_value(v).map_err(|e| FormatError::NotOurs(e.to_string()))?;
-    let names: Vec<String> = z.file_names().map(str::to_string).collect();
-    for name in names {
-        let Some(stem) = name.strip_prefix("assets/") else { continue };
-        let Some(id) = stem.split('.').next().and_then(|s| s.parse::<u64>().ok()) else { continue };
-        if let (Some(data), Some(a)) = (read(&mut z, &name), doc.assets.get_mut(&AssetId(id))) {
-            Arc::make_mut(a).data = Arc::new(data);
-        }
-    }
-    doc.check().map_err(|e| FormatError::NotOurs(e.to_string()))?;
-    Ok(doc)
-}
-
-fn load_legacy_json(bytes: &[u8]) -> Result<Document, FormatError> {
-    let mut v: Value = serde_json::from_slice(bytes).map_err(|e| FormatError::NotOurs(e.to_string()))?;
-    upgrade(&mut v);
-    let mut doc: Document = serde_json::from_value(v.clone()).map_err(|e| FormatError::NotOurs(e.to_string()))?;
-    if let Some(data) = v.get("assetData").and_then(Value::as_object) {
-        for (k, s) in data {
-            if let (Ok(id), Some(s)) = (k.parse::<u64>(), s.as_str())
-                && let Some(a) = doc.assets.get_mut(&AssetId(id))
-            {
-                Arc::make_mut(a).data = Arc::new(base64_decode(s));
-            }
-        }
-    }
-    doc.check().map_err(|e| FormatError::NotOurs(e.to_string()))?;
-    Ok(doc)
-}
-
-/// Bring older documents' JSON up to the current model. Vertical Type was a text frame option
-/// (`content.options.vertical`); it is the story's direction, which a story takes from its first
-/// frame.
-fn upgrade(doc: &mut Value) {
-    let mut vertical = HashSet::new();
-    vertical_frames(doc, &mut vertical, 0);
-    if vertical.is_empty() {
-        return;
-    }
-    let Some(stories) = doc.get_mut("stories").and_then(Value::as_object_mut) else { return };
-    for st in stories.values_mut() {
-        let first = st.get("frames").and_then(|f| f.get(0)).and_then(Value::as_u64);
-        if let (Some(f), Some(st)) = (first, st.as_object_mut())
-            && vertical.contains(&f)
-            && !st.contains_key("vertical")
-        {
-            st.insert("vertical".into(), Value::Bool(true));
-        }
-    }
-}
-
-/// Ids of the text frames in `v` (any depth: groups, anchored objects) whose options say vertical.
-fn vertical_frames(v: &Value, out: &mut HashSet<u64>, depth: usize) {
-    // serde_json already refuses JSON nested deeper than 128 levels.
-    if depth > 256 {
-        return;
-    }
-    match v {
-        Value::Object(m) => {
-            if let (Some(id), Some(c)) = (m.get("id").and_then(Value::as_u64), m.get("content"))
-                && c.get("type").and_then(Value::as_str) == Some("text")
-                && c.get("options").and_then(|o| o.get("vertical")).and_then(Value::as_bool) == Some(true)
-            {
-                out.insert(id);
-            }
-            for c in m.values() {
-                vertical_frames(c, out, depth + 1);
-            }
-        }
-        Value::Array(a) => {
-            for c in a {
-                vertical_frames(c, out, depth + 1);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn base64_decode(s: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let (mut buf, mut bits) = (0u32, 0);
-    for b in s.bytes() {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => continue,
-        } as u32;
-        buf = buf << 6 | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-        }
-    }
-    out
-}
+pub use craft_designcraft_format::{
+    EXTENSION, Error as FormatError, MAX_PREVIEW_BYTES, MIME, PREVIEW, VERSION, is_designcraft, read_preview, starts_designcraft,
+};
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use designcraft_doc::build::NewDocument;
-    use designcraft_doc::geom::Rect;
-    use designcraft_doc::{Asset, ParaFormat, SpreadRef};
+mod tests;
 
-    #[test]
-    fn roundtrip_with_assets() {
-        let mut d = Document::new(&NewDocument { pages: 3, ..Default::default() });
-        let lid = d.default_layer();
-        d.add_text_frame(SpreadRef::Doc(0), Rect::new(10.0, 10.0, 200.0, 200.0), lid, "héllo\nworld", ParaFormat::default()).unwrap();
-        let aid = AssetId(d.alloc());
-        d.assets.insert(
-            aid,
-            Arc::new(Asset {
-                page: 0,
-                id: aid,
-                name: "x.png".into(),
-                mime: "image/png".into(),
-                link: None,
-                data: Arc::new(vec![1, 2, 3, 4]),
-                pixels: Some((1, 1)),
-            }),
-        );
-        let bytes = save(&d).unwrap();
-        assert!(bytes.starts_with(b"PK"));
-        let back = load(&bytes).unwrap();
-        assert_eq!(back.page_count(), 3);
-        assert_eq!(*back.assets[&aid].data, vec![1, 2, 3, 4]);
-        assert_eq!(back.stories, d.stories);
+/// Serialize a DesignCraft document to `.designcraft` bytes.
+pub fn save(doc: &Document) -> Result<Vec<u8>, FormatError> {
+    save_with_preview(doc, None)
+}
+
+/// [`save`], plus a PNG preview of the first page.
+pub fn save_with_preview(doc: &Document, preview: Option<&[u8]>) -> Result<Vec<u8>, FormatError> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    write(&mut out, doc, preview)?;
+    Ok(out.into_inner())
+}
+
+/// [`save_with_preview`] into `out`, so a writer that stops on cancellation stops the write at
+/// its next chunk. Linked assets are stored as their record and proxy only.
+pub fn write<W: std::io::Write + std::io::Seek>(out: &mut W, doc: &Document, preview: Option<&[u8]>) -> Result<(), FormatError> {
+    if let Some(id) = doc.non_finite_item() {
+        return Err(FormatError::Unsaveable(format!("object {} has a position or size that is not a finite number", id.0)));
     }
-
-    /// The object of the item `id` in a document's JSON.
-    fn item_json(v: &mut Value, id: u64) -> Option<&mut Value> {
-        if v.get("id").and_then(Value::as_u64) == Some(id) && v.get("content").is_some() {
-            return Some(v);
-        }
-        match v {
-            Value::Object(m) => m.values_mut().find_map(|c| item_json(c, id)),
-            Value::Array(a) => a.iter_mut().find_map(|c| item_json(c, id)),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn frame_level_vertical_text_opens_as_a_vertical_story() {
-        // Documents that set Vertical on the frame: the story takes its first frame's direction.
-        let mut d = Document::new(&NewDocument::default());
-        let lid = d.default_layer();
-        let (a, sid) = d.add_text_frame(SpreadRef::Doc(0), Rect::new(72.0, 72.0, 200.0, 400.0), lid, "縦書き", ParaFormat::default()).unwrap();
-        let (b, _) = d.add_text_frame(SpreadRef::Doc(0), Rect::new(300.0, 72.0, 428.0, 400.0), lid, "", ParaFormat::default()).unwrap();
-        d.thread(a, b).unwrap();
-        let (c, other) = d.add_text_frame(SpreadRef::Doc(0), Rect::new(450.0, 72.0, 550.0, 400.0), lid, "横", ParaFormat::default()).unwrap();
-        let mut v = serde_json::to_value(&d).unwrap();
-        item_json(&mut v, a.0).unwrap()["content"]["options"]["vertical"] = json!(true);
-        item_json(&mut v, c.0).unwrap()["content"]["options"]["vertical"] = json!(false);
-        let json = serde_json::to_vec(&v).unwrap();
-        let mut zipped = Cursor::new(Vec::new());
+    let mut compact = doc.clone();
+    compact.compact_assets();
+    check_document_readable(&compact)?;
+    let mut owned_assets = Vec::new();
+    let mut owned_proxies = Vec::new();
+    for asset in compact.assets.values() {
+        let id = asset.id.0.to_string();
+        if let Some(proxy) = &asset.proxy
+            && let Some(bytes) = proxy.data.embedded_bytes()
         {
-            let mut z = zip::ZipWriter::new(&mut zipped);
-            z.start_file("document.json", zip::write::SimpleFileOptions::default()).unwrap();
-            z.write_all(&json).unwrap();
-            z.finish().unwrap();
+            owned_proxies.push((id.clone(), proxy.mime.clone(), bytes.clone()));
         }
-        for bytes in [json.clone(), zipped.into_inner()] {
-            let back = load(&bytes).unwrap();
-            assert!(back.stories[&sid].vertical);
-            assert!(!back.stories[&other].vertical);
-            // Saved again, the direction is the story's.
-            let again = load(&save(&back).unwrap()).unwrap();
-            assert!(again.stories[&sid].vertical && !again.stories[&other].vertical);
+        if asset.storage == Storage::Linked {
+            continue;
+        }
+        let data = asset.data.load().map_err(|e| FormatError::Unsaveable(format!("image {}: {e}", asset.name)))?;
+        owned_assets.push((id, asset.mime.clone(), data));
+    }
+    let assets = owned_assets.iter().map(|(id, mime, data)| craft_designcraft_format::Asset { id, mime, data }).collect::<Vec<_>>();
+    let proxies = owned_proxies.iter().map(|(id, mime, data)| craft_designcraft_format::Asset { id, mime, data }).collect::<Vec<_>>();
+    craft_designcraft_format::write_to(out, &compact, concat!("DesignCraft ", env!("CARGO_PKG_VERSION")), preview, &assets, &proxies)
+}
+
+/// The shared writer accepts deeper JSON than its bounded reader. Check the actual encoding,
+/// not a group count: groups are only one of several sources of nested document data.
+///
+/// Leave asset payloads and previews out of this probe. They do not affect document decoding,
+/// and rereading them would duplicate potentially large image buffers and defeat streaming
+/// recovery writes. This adds one serialization/compression and bounded decode of document
+/// metadata only; those temporary buffers are dropped before the real archive is written.
+fn check_document_readable(doc: &Document) -> Result<(), FormatError> {
+    let probe = craft_designcraft_format::save(doc, concat!("DesignCraft ", env!("CARGO_PKG_VERSION")), None, &[], &[])?;
+    craft_designcraft_format::load::<Document>(&probe)
+        .map(drop)
+        .map_err(|error| FormatError::Unsaveable(format!("the document would not reopen: {error}")))
+}
+
+/// Required native format version for a document. Kept for app-side compatibility; inference is
+/// performed by the shared codec over the serialized neutral document schema.
+#[cfg(test)]
+fn required_version(doc: &Document) -> u32 {
+    let Ok(value) = serde_json::to_value(doc) else { return VERSION };
+    let owned_assets =
+        doc.assets.values().map(|asset| (asset.id.0.to_string(), asset.mime.clone(), asset.data.load().unwrap_or_default())).collect::<Vec<_>>();
+    let assets = owned_assets.iter().map(|(id, mime, data)| craft_designcraft_format::Asset { id, mime, data }).collect::<Vec<_>>();
+    craft_designcraft_format::required_version(&value, &assets)
+}
+
+/// Read `.designcraft` bytes (ZIP, or legacy single JSON).
+pub fn load(bytes: &[u8]) -> Result<Document, FormatError> {
+    let loaded = craft_designcraft_format::load::<Document>(bytes)?;
+    let mut doc = loaded.document;
+    let fingerprint = std::collections::hash_map::RandomState::new();
+    let mut dedup: HashMap<u64, Vec<AssetData>> = HashMap::new();
+    for (raw_id, bytes) in loaded.assets {
+        let Ok(id) = raw_id.parse::<u64>() else { continue };
+        let asset_id = AssetId(id);
+        let Some(asset) = doc.assets.get_mut(&asset_id) else { continue };
+        let same = dedup.entry(fingerprint.hash_one(bytes.as_slice())).or_default();
+        let data = match same.iter().find(|data| data.embedded_bytes().is_some_and(|b| **b == bytes)) {
+            Some(data) => data.clone(),
+            None => {
+                let data = AssetData::embedded(bytes);
+                same.push(data.clone());
+                data
+            }
+        };
+        Arc::make_mut(asset).data = data;
+    }
+    for (raw_id, bytes) in loaded.proxies {
+        let Ok(id) = raw_id.parse::<u64>() else { continue };
+        let Some(asset) = doc.assets.get_mut(&AssetId(id)) else { continue };
+        if asset.proxy.is_some() {
+            Arc::make_mut(asset).proxy.iter_mut().for_each(|proxy| proxy.data = AssetData::embedded(bytes.clone()));
         }
     }
-
-    #[test]
-    fn documents_saved_before_glyph_fallback_keep_their_fallback_fonts() {
-        let d = Document::new(&NewDocument::default());
-        assert!(!d.settings.glyph_fallback);
-        assert!(!load(&save(&d).unwrap()).unwrap().settings.glyph_fallback, "saved and read as off");
-        let mut on = d.clone();
-        on.settings.glyph_fallback = true;
-        assert!(load(&save(&on).unwrap()).unwrap().settings.glyph_fallback);
-        // Written before the setting existed: drawn from fallback fonts, as they were.
-        let mut v = serde_json::to_value(&d).unwrap();
-        v["settings"].as_object_mut().unwrap().remove("glyphFallback").unwrap();
-        assert!(load(&serde_json::to_vec(&v).unwrap()).unwrap().settings.glyph_fallback);
-    }
-
-    #[test]
-    fn rejects_garbage_and_newer_versions() {
-        assert!(load(b"nope").is_err());
-        let mut buf = Cursor::new(Vec::new());
+    for asset in doc.assets.values_mut() {
+        // The document's own path is unknown here; open re-resolves relative links against it.
+        if asset.storage == Storage::Linked
+            && let Some(source) = LinkedSource::of(asset, None)
         {
-            let mut z = zip::ZipWriter::new(&mut buf);
-            z.start_file("meta.json", zip::write::SimpleFileOptions::default()).unwrap();
-            z.write_all(br#"{"version": 99}"#).unwrap();
-            z.finish().unwrap();
+            Arc::make_mut(asset).data = AssetData::linked(source);
         }
-        assert!(matches!(load(&buf.into_inner()), Err(FormatError::TooNew(99))));
+    }
+    doc.merge_duplicate_assets();
+    doc.mark_differing_margins_local();
+    doc.renumber_duplicate_items();
+    doc.drop_dangling_story_frames();
+    doc.check().map_err(|error| FormatError::NotOurs(error.to_string()))?;
+    normalize_story_revisions_on_load(&mut doc);
+    Ok(doc)
+}
+
+/// Rebase extreme persisted top-level revisions while preserving each link's freshness.
+/// Keep the original parent revisions: a linked child may itself be a high-revision parent.
+fn normalize_story_revisions_on_load(doc: &mut Document) {
+    let original: HashMap<_, _> = doc.stories.iter().filter(|(_, story)| story.rev >= (1_u64 << 63)).map(|(&id, story)| (id, story.rev)).collect();
+    if original.is_empty() {
+        return;
+    }
+    for (id, story) in &mut doc.stories {
+        let rebase = original.contains_key(id);
+        let link = story.link.and_then(|(parent, copied)| original.get(&parent).map(|&rev| (parent, if copied == rev { 0 } else { u64::MAX })));
+        if !rebase && link.is_none() {
+            continue;
+        }
+        let story = Arc::make_mut(story);
+        if rebase {
+            story.rev = 0;
+        }
+        if let Some(link) = link {
+            story.link = Some(link);
+        }
     }
 }
